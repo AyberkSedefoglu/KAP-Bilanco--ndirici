@@ -1,0 +1,11 @@
+.venv/
+raporlar/
+cache/
+tmp_verify_out/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.egg-info/
+dist/
+build/

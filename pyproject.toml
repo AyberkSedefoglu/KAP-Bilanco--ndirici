@@ -1,0 +1,33 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "kap-indir"
+version = "0.1.0"
+description = "KAP (Kamuyu Aydınlatma Platformu) çeyreklik finansal rapor ve faaliyet raporu indirici"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx>=0.28.0",
+    "beautifulsoup4>=4.12.3",
+    "lxml>=5.3.0",
+    "rich>=13.9.0",
+    "pypdf>=7.1.1",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[project.scripts]
+kap-indir = "kap_indir.cli:main"
+kap-indir-gui = "kap_indir.gui:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/kap_indir"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
