@@ -1,5 +1,7 @@
 # KAP İndir — Çeyreklik Bilanço ve Faaliyet Raporu Otomasyonu
 
+**Türkçe** | [English](README.en.md)
+
 `kap-indir`, **Kamuyu Aydınlatma Platformu (KAP)**'nun güncel (Mart 2025 sonrası) altyapısından hisse senetlerinin çeyreklik **Finansal Raporlarını (Bilanço, Gelir Tablosu, Nakit Akış, Dipnotlar)** ve **Yönetim Kurulu Faaliyet Raporlarını** sıfır veri kaybıyla indiren ve doğrulayan Python aracıdır.
 
 ## Hızlı Başlangıç (Görsel Seçim Ekranı)

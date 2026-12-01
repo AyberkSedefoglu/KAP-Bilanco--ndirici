@@ -22,6 +22,7 @@ bist_companies.json
 *.json
 *.md
 !/README.md
+!/README.en.md
 *.part
 *.tmp
 
