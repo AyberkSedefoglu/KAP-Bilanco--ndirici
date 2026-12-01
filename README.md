@@ -7,19 +7,19 @@
 Komut ezberlemeden görsel ekrandan hisse ve çeyrek seçmek için klasördeki **[KAP_Indir.bat](KAP_Indir.bat)** dosyasına çift tıklamanız veya terminalden şu komutu çalıştırmanız yeterlidir:
 
 ```powershell
-cd d:\finans
+cd path/to/KAP-Bilanco-Indirici
 uv run kap-indir-gui
 ```
 
 Görsel ekrandan:
 - Tek tek hisse arayıp ekleyebilir veya **"Tüm BIST Şirketleri (Sıralı ve Molalı)"** seçeneğini işaretleyebilirsiniz,
 - **Belirli Çeyrek Seç** (ör. Yıl `2026` + `Q3`) veya **Son N Çeyrek** seçebilirsiniz,
-- **KAP Blok Koruması** profilini seçip canlı ilerlemeyi ve mola geri sayımını takip edebilir, istediğiniz zaman **Duraklat**ıp daha sonra **Kaldığı Yerden Devam Et** diyebilirsiniz.
+- **İstek Hız Sınırlama (Rate Limiting)** profilini seçip canlı ilerlemeyi ve bekleme geri sayımını takip edebilir, istediğiniz zaman **Duraklat**ıp daha sonra **Kaldığı Yerden Devam Et** diyebilirsiniz.
 
 ## Öne Çıkan Özellikler
 
 - **Resmi BIST Şirket Rehberi (`kap.org.tr/tr/bist-sirketler`):** `GARAN` gibi aramalarda yan kuruluşlara (`GARFL`) veya borçlanma kodlarına (`TGB`) takılmadan her şirketi tekil ana hisse koduyla eşleştirir.
-- **KAP Blok Korumalı Toplu İndirme (`--tumu` / `--koruma`):** Hisseleri eşzamanlı değil **sıralı** indirir; istekler ve hisseler arasına rastgele bekleme (jitter) koyar, her 25 hissede bir otomatik soğuma molası verir (20–35 sn) ve `403`/`429` uyarısında otomatik devre kesiciyle güvenli durur.
+- **İstek Hız Sınırlamalı (Rate Limiting) Toplu İndirme (`--tumu` / `--koruma`):** Sunucu yükünü azaltmak amacıyla hisseleri eşzamanlı değil **sıralı** indirir; istekler ve hisseler arasına değişken bekleme süresi (jitter) ekler, her 25 hissede bir otomatik ara verir (20–35 sn) ve `403`/`429` HTTP yanıtlarında işlemi otomatik olarak durdurur.
 - **Kaldığı Yerden Devam (`--devam`):** Her hisse bittiğinde `raporlar/_batch_state.json` güncellenir; yarıda kesilse bile aynı yerden devam eder.
 - **Sıfır Veri Kaybı ve Bütünlük Doğrulaması:**
   - İndirilen tüm PDF'ler `%PDF-` başlık kontrolünden geçirilir ve SHA-256 hash ile `manifest.json` dosyasına kaydedilir.
@@ -32,7 +32,7 @@ Görsel ekrandan:
 # Yalnızca belirli bir çeyreği indir (ör. 2026 3. Çeyrek)
 uv run kap-indir THYAO FROTO --ceyrek 2026-Q3
 
-# Tüm BIST şirketlerinin 2026-Q3 raporlarını blok korumalı ve molalı indir
+# Tüm BIST şirketlerinin 2026-Q3 raporlarını istek hız sınırlamalı (rate limiting) ve aralıklı indir
 uv run kap-indir --tumu --ceyrek 2026-Q3 --koruma guvenli
 
 # Yarıda kalan toplu indirmeyi kaldığı yerden devam ettir
@@ -63,7 +63,7 @@ raporlar/
         └── THYAO_2026-Q3_Tablolar.json
 ```
 
-## Kütüphane Olarak Kullanım (İlerideki Web Entegrasyonu İçin)
+## Modüler Python Kullanımı
 
 Çekirdek mantık CLI ve GUI'den bağımsızdır ve doğrudan Python'dan içe aktarılabilir:
 
@@ -77,3 +77,11 @@ manifest = download_ticker(
     output_dir=Path("raporlar"),
 )
 ```
+
+## Sorumluluk Reddi (Disclaimer)
+
+Bu proje yalnızca bireysel araştırma ve eğitim amaçlı geliştirilmiştir. İndirilen finansal raporların ve kamuyu aydınlatma verilerinin tüm hakları ilgili şirketlere, Merkezi Kayıt Kuruluşu'na (MKK) ve Kamuyu Aydınlatma Platformu'na (KAP) aittir. Bu depo herhangi bir toplu finansal veri barındırmaz; aracın kullanım koşullarına ve veri sağlama kurallarına uygun şekilde kullanılması tamamen kullanıcının sorumluluğundadır.
+
+## Lisans
+
+Bu proje **MIT Lisansı** ile lisanslanmıştır. Ayrıntılar için [LICENSE](LICENSE) dosyasına bakabilirsiniz.

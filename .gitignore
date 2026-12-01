@@ -1,7 +1,5 @@
+# Python ve sanal ortam
 .venv/
-raporlar/
-cache/
-tmp_verify_out/
 __pycache__/
 *.pyc
 *.pyo
@@ -9,3 +7,23 @@ __pycache__/
 *.egg-info/
 dist/
 build/
+
+# İndirme çıktıları, önbellek ve toplu veri dosyaları
+raporlar/
+cache/
+tmp_verify_out/
+_batch_state.json
+manifest.json
+bist_companies.json
+*.pdf
+*_Tablolar.json
+*_Tablolar.md
+*Analiz_Paketi.md
+*.json
+*.md
+!/README.md
+*.part
+*.tmp
+
+# Kişisel takip listeleri
+watchlist.txt
