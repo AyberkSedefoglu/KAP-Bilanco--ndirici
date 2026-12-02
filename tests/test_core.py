@@ -13,10 +13,15 @@ from kap_indir.classifier import (
 )
 from kap_indir.client import (
     _JAVA_BYTE_ARRAY_PREFIX,
+    DEFAULT_HEADERS,
+    USER_AGENT,
     KapClient,
+    KapRateLimitError,
+    KapRequestLimitError,
     chunk_date_range,
     parse_content_disposition_filename,
 )
+from kap_indir.registry import DEFAULT_HEADERS as REGISTRY_HEADERS
 from kap_indir.models import AttachmentCandidate, DisclosureRecord
 from kap_indir.table_parser import parse_financial_tables
 
@@ -217,3 +222,53 @@ def test_parse_financial_tables_corporate_and_integrity() -> None:
     ]
     assert "Sunum Para Birimi:** 1.000.000 TL" in md
     assert "2.583.379" in md
+
+
+def test_honest_user_agent_and_polite_defaults() -> None:
+    assert USER_AGENT.startswith("kap-indir/")
+    assert "Mozilla/" not in USER_AGENT
+    assert "Chrome/" not in USER_AGENT
+    assert DEFAULT_HEADERS["User-Agent"] == USER_AGENT
+    assert REGISTRY_HEADERS["User-Agent"] == USER_AGENT
+
+    client = KapClient()
+    try:
+        assert client.min_delay >= 1.0
+        assert client.max_requests is not None and client.max_requests > 0
+    finally:
+        client.close()
+
+
+def test_kap_client_request_limit_and_hard_block_no_retry() -> None:
+    import httpx
+    import pytest
+
+    calls = 0
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, text="<html></html>")
+
+    limited_http = httpx.Client(transport=httpx.MockTransport(ok_handler))
+    client = KapClient(min_delay=0.0, max_requests=2, client=limited_http)
+    client.fetch_disclosure_html(1)
+    client.fetch_disclosure_html(2)
+    with pytest.raises(KapRequestLimitError):
+        client.fetch_disclosure_html(3)
+    assert calls == 2
+
+    for block_code in (403, 666):
+        block_calls = 0
+
+        def block_handler(request: httpx.Request, code: int = block_code) -> httpx.Response:
+            nonlocal block_calls
+            block_calls += 1
+            return httpx.Response(code, text="blocked")
+
+        blocked_http = httpx.Client(transport=httpx.MockTransport(block_handler))
+        blocked_client = KapClient(min_delay=0.0, max_retries=3, client=blocked_http)
+        with pytest.raises(KapRateLimitError) as exc_info:
+            blocked_client.fetch_disclosure_html(99)
+        assert exc_info.value.status_code == block_code
+        assert block_calls == 1

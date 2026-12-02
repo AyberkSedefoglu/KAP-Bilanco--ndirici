@@ -1,4 +1,4 @@
-"""KAP blok korumalı sıralı toplu indirme motoru, mola yönetimi ve kaldığı yerden devam (checkpoint)."""
+"""İstek hız sınırlamalı (rate-limited) sıralı toplu indirme motoru, mola yönetimi ve checkpoint."""
 
 from __future__ import annotations
 
@@ -14,7 +14,13 @@ from pathlib import Path
 from typing import Any, Literal
 
 from kap_indir.classifier import ConsolidationPref, LangPref
-from kap_indir.client import BatchStoppedError, KapClient, KapRateLimitError, interruptible_sleep
+from kap_indir.client import (
+    BatchStoppedError,
+    KapClient,
+    KapRateLimitError,
+    KapRequestLimitError,
+    interruptible_sleep,
+)
 from kap_indir.models import TickerManifest
 from kap_indir.registry import BistRegistry
 from kap_indir.service import ProgressCallback, download_ticker
@@ -22,10 +28,16 @@ from kap_indir.service import ProgressCallback, download_ticker
 BatchStatus = Literal["running", "paused", "completed", "halted_rate_limit"]
 BATCH_STATE_FILENAME = "_batch_state.json"
 
+DEFAULT_POLICY_NAME = "guvenli"
+HARD_MAX_REQUESTS = 2000
+HARD_MAX_TICKERS_PER_RUN = 150
+FAST_MODE_MAX_TICKERS = 10
+FAST_MODE_MAX_REQUESTS = 100
+
 
 @dataclass(frozen=True, slots=True)
 class BatchPolicy:
-    """KAP sunucularından blok yememek için hız sınırı ve mola politikası."""
+    """Sunucu yükünü azaltmak için istek hız sınırı, mola ve sayı sınırı politikası."""
 
     name: str
     label: str
@@ -37,24 +49,16 @@ class BatchPolicy:
     rate_limit_backoff: float
     max_consecutive_blocks: int
     max_consecutive_errors: int
+    max_requests: int = 500
+    max_tickers_per_run: int | None = 50
+    is_fast: bool = False
+    warning: str = ""
 
 
 BATCH_POLICIES: dict[str, BatchPolicy] = {
-    "normal": BatchPolicy(
-        name="normal",
-        label="Normal (Az hisse için hızlı)",
-        request_delay=(0.4, 0.8),
-        ticker_delay=(0.8, 1.5),
-        skip_delay=(0.2, 0.4),
-        cooldown_every=50,
-        cooldown_seconds=(15.0, 25.0),
-        rate_limit_backoff=15.0,
-        max_consecutive_blocks=3,
-        max_consecutive_errors=6,
-    ),
     "guvenli": BatchPolicy(
         name="guvenli",
-        label="Güvenli Toplu (25 hissede bir 20-35sn mola)",
+        label="Nazik / Varsayılan (1.0-1.8sn bekleme, maks. 50 hisse / 500 istek)",
         request_delay=(1.0, 1.8),
         ticker_delay=(2.0, 4.0),
         skip_delay=(0.3, 0.6),
@@ -63,10 +67,14 @@ BATCH_POLICIES: dict[str, BatchPolicy] = {
         rate_limit_backoff=30.0,
         max_consecutive_blocks=3,
         max_consecutive_errors=6,
+        max_requests=500,
+        max_tickers_per_run=50,
+        is_fast=False,
+        warning="",
     ),
     "ekstra_nazik": BatchPolicy(
         name="ekstra_nazik",
-        label="Ekstra Nazik (15 hissede bir 35-55sn mola)",
+        label="Ekstra Nazik (1.6-2.8sn bekleme, maks. 100 hisse / 800 istek)",
         request_delay=(1.6, 2.8),
         ticker_delay=(3.5, 6.0),
         skip_delay=(0.5, 1.0),
@@ -75,16 +83,43 @@ BATCH_POLICIES: dict[str, BatchPolicy] = {
         rate_limit_backoff=45.0,
         max_consecutive_blocks=2,
         max_consecutive_errors=5,
+        max_requests=800,
+        max_tickers_per_run=100,
+        is_fast=False,
+        warning="",
+    ),
+    "hizli": BatchPolicy(
+        name="hizli",
+        label="Hızlı [UYARI] (0.5-0.9sn bekleme, maks. 10 hisse / 100 istek)",
+        request_delay=(0.5, 0.9),
+        ticker_delay=(1.0, 1.8),
+        skip_delay=(0.25, 0.5),
+        cooldown_every=10,
+        cooldown_seconds=(15.0, 25.0),
+        rate_limit_backoff=20.0,
+        max_consecutive_blocks=2,
+        max_consecutive_errors=4,
+        max_requests=FAST_MODE_MAX_REQUESTS,
+        max_tickers_per_run=FAST_MODE_MAX_TICKERS,
+        is_fast=True,
+        warning=(
+            "UYARI: Hızlı mod KAP sunucularına daha sık istek gönderir ve HTTP 403/429/666 "
+            "hız sınırı riskini artırır. Yalnızca az sayıda hisse "
+            "(en fazla 10 hisse / 100 istek) için kullanın."
+        ),
     ),
 }
 
+POLICY_ALIASES: dict[str, str] = {"normal": "hizli", "nazik": "guvenli"}
+
 
 def get_policy(name: str) -> BatchPolicy:
-    if name not in BATCH_POLICIES:
+    resolved = POLICY_ALIASES.get(name, name)
+    if resolved not in BATCH_POLICIES:
         raise ValueError(
             f"Geçersiz koruma profili: '{name}'. Seçenekler: {', '.join(BATCH_POLICIES)}"
         )
-    return BATCH_POLICIES[name]
+    return BATCH_POLICIES[resolved]
 
 
 @dataclass(slots=True)
@@ -119,7 +154,7 @@ class BatchState:
             created_at=str(data["created_at"]),
             updated_at=str(data.get("updated_at", "")),
             status=data.get("status", "paused"),
-            policy_name=str(data.get("policy_name", "guvenli")),
+            policy_name=str(data.get("policy_name", DEFAULT_POLICY_NAME)),
             tickers=list(data.get("tickers") or []),
             completed_tickers=list(data.get("completed_tickers") or []),
             skipped_tickers=list(data.get("skipped_tickers") or []),
@@ -197,7 +232,7 @@ def run_batch(
     tickers: list[str] | None = None,
     output_dir: Path = Path("raporlar"),
     cache_dir: Path = Path("cache"),
-    policy_name: str = "guvenli",
+    policy_name: str = DEFAULT_POLICY_NAME,
     quarters: list[tuple[int, int]] | None = None,
     last_n: int | None = 8,
     from_year: int | None = None,
@@ -216,8 +251,10 @@ def run_batch(
     on_event: ProgressCallback | None = None,
     kap_client: KapClient | None = None,
     registry: BistRegistry | None = None,
+    max_requests: int | None = None,
+    max_tickers_per_run: int | None = None,
 ) -> BatchRunResult:
-    """Hisse listesini blok korumalı, sıralı, molalı ve checkpoint destekli şekilde indirir."""
+    """Hisse listesini istek hız sınırlamalı, sıralı, molalı ve checkpoint destekli şekilde indirir."""
     out_path = Path(output_dir)
     c_dir = Path(cache_dir)
 
@@ -267,12 +304,32 @@ def run_batch(
         )
 
     policy = get_policy(policy_name)
+    state.policy_name = policy.name
     save_batch_state(out_path, state)
+
+    req_cap = (
+        policy.max_requests
+        if max_requests is None
+        else max(1, min(max_requests, HARD_MAX_REQUESTS))
+    )
+    ticker_cap = (
+        policy.max_tickers_per_run
+        if max_tickers_per_run is None
+        else max(1, min(max_tickers_per_run, HARD_MAX_TICKERS_PER_RUN))
+    )
+    if policy.is_fast:
+        req_cap = min(req_cap, FAST_MODE_MAX_REQUESTS)
+        ticker_cap = (
+            min(ticker_cap, FAST_MODE_MAX_TICKERS)
+            if ticker_cap is not None
+            else FAST_MODE_MAX_TICKERS
+        )
 
     total_count = len(state.tickers)
     done_set = set(state.completed_tickers)
     manifests: dict[str, TickerManifest] = {}
     active_since_cooldown = 0
+    processed_this_run = 0
     consecutive_blocks = 0
     consecutive_errors = 0
     stopped_reason = "completed"
@@ -282,6 +339,7 @@ def run_batch(
         min_delay=policy.request_delay[0],
         max_delay=policy.request_delay[1],
         rate_limit_backoff=policy.rate_limit_backoff,
+        max_requests=req_cap,
         stop_event=stop_event,
     )
     if not own_client and stop_event is not None and client.stop_event is None:
@@ -303,6 +361,14 @@ def run_batch(
             policy=policy.name,
             resumed=resume_state is not None,
         )
+        if policy.is_fast:
+            _emit(
+                on_event,
+                "fast_mode_warning",
+                warning=policy.warning,
+                max_tickers=ticker_cap,
+                max_requests=req_cap,
+            )
 
         for idx, ticker in enumerate(state.tickers, start=1):
             if stop_event is not None and stop_event.is_set():
@@ -314,6 +380,20 @@ def run_batch(
 
             if ticker in done_set:
                 continue
+
+            if ticker_cap is not None and processed_this_run >= ticker_cap:
+                state.status = "paused"
+                stopped_reason = "paused_ticker_limit"
+                save_batch_state(out_path, state)
+                _emit(
+                    on_event,
+                    "session_limit_reached",
+                    limit_type="tickers",
+                    limit=ticker_cap,
+                    completed=len(state.completed_tickers),
+                    total=total_count,
+                )
+                break
 
             _emit(
                 on_event,
@@ -364,6 +444,7 @@ def run_batch(
 
                 consecutive_blocks = 0
                 consecutive_errors = 0
+                processed_this_run += 1
                 save_batch_state(out_path, state)
 
                 _emit(
@@ -378,7 +459,7 @@ def run_batch(
                     missing_quarters=ticker_summary.get("missing_quarters", []),
                 )
 
-                # Sonraki hisseye geçmeden önce blok korumalı bekleme / periyodik mola
+                # Sonraki hisseye geçmeden önce hız sınırlamalı bekleme / periyodik mola
                 has_more = len(done_set) < total_count
                 if has_more:
                     if did_download:
@@ -390,7 +471,7 @@ def run_batch(
                                 cd_sec,
                                 stop_event,
                                 on_event,
-                                reason=f"{policy.cooldown_every} hisse tamamlandı — KAP blok koruması molası",
+                                reason=f"{policy.cooldown_every} hisse tamamlandı — sunucu yükünü azaltma molası",
                             ):
                                 state.status = "paused"
                                 stopped_reason = "paused"
@@ -476,8 +557,24 @@ def run_batch(
                     _emit(on_event, "batch_paused", completed=len(state.completed_tickers), total=total_count)
                     break
 
+            except KapRequestLimitError as exc:
+                state.status = "paused"
+                stopped_reason = "paused_request_limit"
+                save_batch_state(out_path, state)
+                _emit(
+                    on_event,
+                    "session_limit_reached",
+                    limit_type="requests",
+                    limit=exc.max_requests,
+                    request_count=exc.request_count,
+                    completed=len(state.completed_tickers),
+                    total=total_count,
+                )
+                break
+
             except Exception as exc:
                 consecutive_errors += 1
+                processed_this_run += 1
                 state.failed_tickers[ticker] = str(exc)
                 save_batch_state(out_path, state)
                 _emit(on_event, "ticker_error", ticker=ticker, error=str(exc))

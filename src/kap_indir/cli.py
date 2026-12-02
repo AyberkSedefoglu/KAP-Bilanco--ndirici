@@ -14,7 +14,13 @@ from typing import Any
 from rich.console import Console
 from rich.table import Table
 
-from kap_indir.batch import BATCH_POLICIES, load_batch_state, run_batch
+from kap_indir.batch import (
+    DEFAULT_POLICY_NAME,
+    FAST_MODE_MAX_TICKERS,
+    get_policy,
+    load_batch_state,
+    run_batch,
+)
 from kap_indir.bundle import merge_analysis_package
 from kap_indir.models import QuarterReport, TickerManifest
 from kap_indir.pdf_trimmer import trim_footnotes_pdf
@@ -52,7 +58,10 @@ def _read_watchlist(path: Path) -> list[str]:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="kap-indir",
-        description="KAP (kap.org.tr) üzerinden çeyreklik bilanço ve faaliyet raporlarını kayıpsız indirir.",
+        description=(
+            "Resmi olmayan araç (KAP/MKK ile bağlantısı yoktur). "
+            "Çeyreklik bilanço ve faaliyet raporlarını nazik hız sınırı ile indirir."
+        ),
     )
     parser.add_argument(
         "tickers",
@@ -87,9 +96,22 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--koruma",
-        choices=list(BATCH_POLICIES.keys()),
+        choices=["guvenli", "ekstra_nazik", "hizli", "normal"],
+        metavar="{guvenli,ekstra_nazik,hizli}",
         default=None,
-        help="KAP blok koruma profili (normal | guvenli | ekstra_nazik; --tumu için varsayılan: guvenli)",
+        help="İstek hız sınırı profili (varsayılan: guvenli [nazik]; ekstra_nazik; hizli [uyarılı, maks. 10 hisse])",
+    )
+    parser.add_argument(
+        "--maks-hisse",
+        type=int,
+        default=None,
+        help="Tek oturumda işlenecek maksimum hisse sayısı",
+    )
+    parser.add_argument(
+        "--maks-istek",
+        type=int,
+        default=None,
+        help="Tek oturumda yapılacak maksimum HTTP istek sayısı",
     )
     parser.add_argument(
         "--devam",
@@ -379,7 +401,7 @@ def main(argv: list[str] | None = None) -> int:
         quarters = None
         from_year, to_year = None, None
         last_n = None
-        policy_name = args.koruma or state.policy_name
+        policy_name = args.koruma or state.policy_name or DEFAULT_POLICY_NAME
     else:
         resume_state = None
         tickers: list[str] = list(args.tickers or [])
@@ -415,9 +437,18 @@ def main(argv: list[str] | None = None) -> int:
 
         from_year, to_year = args.yil if args.yil else (None, None)
         last_n = None if (quarters is not None or from_year is not None) else args.son
-        policy_name = args.koruma or (
-            "guvenli" if (args.tumu or len(unique_tickers) >= 10) else "normal"
-        )
+        policy_name = args.koruma or DEFAULT_POLICY_NAME
+
+    policy = get_policy(policy_name)
+    if policy.is_fast and not args.preview:
+        if not args.devam and (args.tumu or len(unique_tickers) > FAST_MODE_MAX_TICKERS):
+            console.print(
+                "[bold red][UYARI][/bold red] Hızlı mod (--koruma hizli) en fazla 10 hisse ile "
+                "sınırlıdır ve --tumu ile kullanılamaz. Nazik varsayılan mod (--koruma guvenli) "
+                "veya --koruma ekstra_nazik kullanın."
+            )
+            return 2
+        console.print(f"[bold yellow][UYARI][/bold yellow] {policy.warning}")
 
     if args.preview:
         exit_code = 0
@@ -499,6 +530,12 @@ def main(argv: list[str] | None = None) -> int:
             console.print(
                 "[red][KORUMA][/red] Ardışık KAP hız sınırı nedeniyle güvenli durduruldu."
             )
+        elif event == "session_limit_reached":
+            limit_kind = "hisse" if payload.get("limit_type") == "tickers" else "istek"
+            console.print(
+                f"[yellow][SINIR][/yellow] Oturum {limit_kind} sınırı ({payload['limit']}) doldu "
+                f"({payload['completed']}/{payload['total']}). Kalanlar için --devam ile sürdürebilirsiniz."
+            )
         elif event == "ticker_error":
             console.print(f"[red][HATA][/red] {payload['ticker']}: {payload['error']}")
 
@@ -507,7 +544,7 @@ def main(argv: list[str] | None = None) -> int:
             tickers=None if resume_state else unique_tickers,
             output_dir=args.out,
             cache_dir=args.cache_dir,
-            policy_name=policy_name,
+            policy_name=policy.name,
             quarters=quarters,
             last_n=last_n,
             from_year=from_year,
@@ -524,6 +561,8 @@ def main(argv: list[str] | None = None) -> int:
             resume_state=resume_state,
             stop_event=stop_event,
             on_event=on_event,
+            max_requests=args.maks_istek,
+            max_tickers_per_run=args.maks_hisse,
         )
     finally:
         signal.signal(signal.SIGINT, prev_sigint)

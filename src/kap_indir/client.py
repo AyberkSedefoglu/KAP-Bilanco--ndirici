@@ -1,4 +1,4 @@
-"""KAP (kap.org.tr) resmi web API ve ek dosya istemcisi."""
+"""KAP (kap.org.tr) web uç noktaları ve ek dosya istemcisi (resmi olmayan araç)."""
 
 from __future__ import annotations
 
@@ -23,16 +23,17 @@ BY_CRITERIA_URL = f"{BASE_URL}/tr/api/disclosure/members/byCriteria"
 DISCLOSURE_PAGE_URL = f"{BASE_URL}/tr/Bildirim/{{index}}"
 BILDIRIM_PDF_URL = f"{BASE_URL}/tr/api/BildirimPdf/{{index}}"
 
-BROWSER_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    ),
+USER_AGENT = "kap-indir/0.1.0 (+https://github.com/AyberkSedefoglu/KAP-Bilanco--ndirici)"
+DEFAULT_HEADERS = {
+    "User-Agent": USER_AGENT,
     "Accept": "application/json, text/plain, */*",
     "Accept-Language": "tr-TR,tr;q=0.9,en;q=0.8",
     "Origin": BASE_URL,
     "Referer": f"{BASE_URL}/tr/bildirim-sorgu",
 }
+
+DEFAULT_MIN_DELAY = 1.0
+DEFAULT_MAX_REQUESTS = 500
 
 _FILE_DOWNLOAD_RE = re.compile(r"/tr/api/file/download/([A-Za-z0-9]+)")
 _FILENAME_STAR_RE = re.compile(r"filename\*\s*=\s*(?:UTF-8|utf-8)''([^;\r\n]+)")
@@ -46,7 +47,8 @@ _JAVA_BYTE_ARRAY_PREFIX = (
 _JAVA_HEADER_LEN = len(_JAVA_BYTE_ARRAY_PREFIX) + 4
 
 RETRYABLE_STATUS_CODES = {500, 502, 503, 504}
-RATE_LIMIT_STATUS_CODES = {403, 429}
+RATE_LIMIT_STATUS_CODES = {403, 429, 666}
+HARD_BLOCK_STATUS_CODES = {403, 666}
 
 
 class KapApiError(RuntimeError):
@@ -54,10 +56,19 @@ class KapApiError(RuntimeError):
 
 
 class KapRateLimitError(KapApiError):
-    """KAP tarafından 403/429 hız veya erişim sınırı döndüğünde fırlatılır."""
+    """KAP tarafından 403/429/666 hız veya erişim sınırı döndüğünde fırlatılır."""
 
     def __init__(self, message: str, status_code: int) -> None:
         self.status_code = status_code
+        super().__init__(message)
+
+
+class KapRequestLimitError(KapApiError):
+    """Oturum istek sayısı üst sınırına ulaşıldığında fırlatılır."""
+
+    def __init__(self, message: str, request_count: int, max_requests: int) -> None:
+        self.request_count = request_count
+        self.max_requests = max_requests
         super().__init__(message)
 
 
@@ -142,11 +153,12 @@ class KapClient:
 
     def __init__(
         self,
-        min_delay: float = 0.35,
+        min_delay: float = DEFAULT_MIN_DELAY,
         max_delay: float | None = None,
         max_retries: int = 3,
         rate_limit_backoff: float = 15.0,
         timeout_seconds: float = 60.0,
+        max_requests: int | None = DEFAULT_MAX_REQUESTS,
         stop_event: threading.Event | None = None,
         client: httpx.Client | None = None,
     ) -> None:
@@ -154,12 +166,14 @@ class KapClient:
         self.max_delay = max_delay
         self.max_retries = max_retries
         self.rate_limit_backoff = rate_limit_backoff
+        self.max_requests = max_requests
+        self.request_count: int = 0
         self.stop_event = stop_event
         self._owns_client = client is None
         self._client = client or httpx.Client(
             follow_redirects=True,
             timeout=httpx.Timeout(timeout_seconds, connect=15.0),
-            headers=BROWSER_HEADERS,
+            headers=DEFAULT_HEADERS,
         )
         self._last_request_ts: float = 0.0
 
@@ -197,15 +211,46 @@ class KapClient:
             self._sleep_or_stop(target_delay - elapsed)
         self._last_request_ts = time.monotonic()
 
+    def _consume_request_budget(self, url: str) -> None:
+        if self.max_requests is not None and self.request_count >= self.max_requests:
+            raise KapRequestLimitError(
+                f"Oturum istek sınırı ({self.max_requests} istek) doldu ({url}). "
+                "Sunucu yükünü azaltmak için işlem güvenli şekilde durduruldu.",
+                request_count=self.request_count,
+                max_requests=self.max_requests,
+            )
+        self.request_count += 1
+
+    @staticmethod
+    def _parse_retry_after(resp: httpx.Response, fallback: float) -> float:
+        raw = resp.headers.get("retry-after")
+        if raw:
+            try:
+                val = float(raw.strip())
+                if val > 0:
+                    return max(fallback, min(val, 300.0))
+            except ValueError:
+                pass
+        return fallback
+
     def _request_with_retry(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
         last_exc: Exception | None = None
         for attempt in range(self.max_retries + 1):
             self._throttle()
+            self._consume_request_budget(url)
             try:
                 response = self._client.request(method, url, **kwargs)
+                if response.status_code in HARD_BLOCK_STATUS_CODES:
+                    raise KapRateLimitError(
+                        f"KAP erişim/WAF sınırı (HTTP {response.status_code}): {url}",
+                        status_code=response.status_code,
+                    )
                 if response.status_code in RATE_LIMIT_STATUS_CODES:
                     if attempt < self.max_retries:
-                        self._sleep_or_stop(self.rate_limit_backoff * (2**attempt))
+                        wait_s = self._parse_retry_after(
+                            response, self.rate_limit_backoff * (2**attempt)
+                        )
+                        self._sleep_or_stop(wait_s)
                         continue
                     raise KapRateLimitError(
                         f"KAP erişim/hız sınırı (HTTP {response.status_code}): {url}",
@@ -215,9 +260,7 @@ class KapClient:
                     self._sleep_or_stop(1.0 * (2**attempt))
                     continue
                 return response
-            except BatchStoppedError:
-                raise
-            except KapRateLimitError:
+            except (BatchStoppedError, KapRateLimitError, KapRequestLimitError):
                 raise
             except httpx.TransportError as exc:
                 last_exc = exc
@@ -252,7 +295,7 @@ class KapClient:
                 BY_CRITERIA_URL,
                 json=payload,
                 headers={
-                    **BROWSER_HEADERS,
+                    **DEFAULT_HEADERS,
                     "Content-Type": "application/json",
                 },
             )
@@ -282,7 +325,7 @@ class KapClient:
         resp = self._request_with_retry(
             "GET",
             url,
-            headers={**BROWSER_HEADERS, "Accept": "text/html,application/xhtml+xml,*/*"},
+            headers={**DEFAULT_HEADERS, "Accept": "text/html,application/xhtml+xml,*/*"},
         )
         if resp.status_code != 200:
             raise KapApiError(f"Bildirim sayfası açılamadı ({url}): HTTP {resp.status_code}")
@@ -291,7 +334,7 @@ class KapClient:
     def probe_attachment(self, url: str) -> AttachmentCandidate:
         """Ek dosyanın Content-Disposition üzerinden gerçek dosya adını ve dilini tespit eder."""
         obj_id = url.rstrip("/").split("/")[-1]
-        headers = {**BROWSER_HEADERS, "Accept": "*/*"}
+        headers = {**DEFAULT_HEADERS, "Accept": "*/*"}
 
         resp = self._request_with_retry("HEAD", url, headers=headers)
         if resp.status_code == 405 or (
@@ -299,7 +342,17 @@ class KapClient:
         ):
             # HEAD desteklenmez veya başlık dönmezse stream ile yalnızca başlıkları oku
             self._throttle()
+            self._consume_request_budget(url)
             with self._client.stream("GET", url, headers=headers) as stream_resp:
+                if stream_resp.status_code in RATE_LIMIT_STATUS_CODES:
+                    raise KapRateLimitError(
+                        f"KAP erişim/hız sınırı (HTTP {stream_resp.status_code}): {url}",
+                        status_code=stream_resp.status_code,
+                    )
+                if stream_resp.status_code != 200:
+                    raise KapApiError(
+                        f"Ek dosya sorgulanamadı ({url}): HTTP {stream_resp.status_code}"
+                    )
                 disp = stream_resp.headers.get("content-disposition")
                 ctype = stream_resp.headers.get("content-type", "")
         else:
@@ -327,11 +380,12 @@ class KapClient:
         """Dosyayı atomik olarak diske indirir; (size_bytes, sha256, verified, original_filename) döner."""
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         part_path = dest_path.with_name(dest_path.name + ".part")
-        headers = {**BROWSER_HEADERS, "Accept": "*/*"}
+        headers = {**DEFAULT_HEADERS, "Accept": "*/*"}
 
         last_exc: Exception | None = None
         for attempt in range(self.max_retries + 1):
             self._throttle()
+            self._consume_request_budget(url)
             sha256_hash = hashlib.sha256()
             size_bytes = 0
             first_bytes = bytearray()
@@ -341,9 +395,17 @@ class KapClient:
 
             try:
                 with self._client.stream("GET", url, headers=headers) as resp:
+                    if resp.status_code in HARD_BLOCK_STATUS_CODES:
+                        raise KapRateLimitError(
+                            f"KAP erişim/WAF sınırı (HTTP {resp.status_code}): {url}",
+                            status_code=resp.status_code,
+                        )
                     if resp.status_code in RATE_LIMIT_STATUS_CODES:
                         if attempt < self.max_retries:
-                            self._sleep_or_stop(self.rate_limit_backoff * (2**attempt))
+                            wait_s = self._parse_retry_after(
+                                resp, self.rate_limit_backoff * (2**attempt)
+                            )
+                            self._sleep_or_stop(wait_s)
                             continue
                         raise KapRateLimitError(
                             f"KAP erişim/hız sınırı (HTTP {resp.status_code}): {url}",
@@ -419,11 +481,7 @@ class KapClient:
                 os.replace(part_path, dest_path)
                 return size_bytes, sha256_hash.hexdigest(), verified, orig_name
 
-            except BatchStoppedError:
-                if part_path.exists():
-                    part_path.unlink(missing_ok=True)
-                raise
-            except KapRateLimitError:
+            except (BatchStoppedError, KapRateLimitError, KapRequestLimitError):
                 if part_path.exists():
                     part_path.unlink(missing_ok=True)
                 raise

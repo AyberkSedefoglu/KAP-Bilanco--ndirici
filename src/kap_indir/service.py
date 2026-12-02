@@ -372,7 +372,7 @@ def download_ticker(
                     if not multi_cons_fin:
                         q_consolidation = real_cons
 
-                # 2) Resmi KAP Bilanço/Gelir/Nakit Akış PDF'i (BildirimPdf)
+                # 2) KAP Bilanço/Gelir/Nakit Akış PDF'i (BildirimPdf)
                 pdf_url = BILDIRIM_PDF_URL.format(index=idx)
                 bilanco_name = f"{company.stock_code}_{quarter_key}{suffix}_Bilanco_Tablolari.pdf"
                 bilanco_path = quarter_dir / bilanco_name

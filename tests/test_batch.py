@@ -12,16 +12,19 @@ from unittest.mock import patch
 import pytest
 
 from kap_indir import batch as batch_mod
+from kap_indir import cli as cli_mod
 from kap_indir import gui as gui_mod
 from kap_indir.batch import (
     BATCH_POLICIES,
+    DEFAULT_POLICY_NAME,
     BatchPolicy,
     BatchRunResult,
     BatchState,
+    get_policy,
     load_batch_state,
     run_batch,
 )
-from kap_indir.client import KapRateLimitError
+from kap_indir.client import KapRateLimitError, KapRequestLimitError
 from kap_indir.gui import KapIndirApp
 from kap_indir.models import CompanyInfo, DisclosureRecord, TickerManifest
 from kap_indir.registry import BistRegistry, select_primary_code
@@ -319,3 +322,141 @@ def test_gui_launch_worker_passes_year_range_without_name_error(tmp_path: Path) 
         if app._poll_job is not None:
             root.after_cancel(app._poll_job)
         root.destroy()
+
+
+def test_polite_default_policy_and_fast_mode_warnings_and_caps(tmp_path: Path) -> None:
+    assert DEFAULT_POLICY_NAME == "guvenli"
+    default_policy = get_policy(DEFAULT_POLICY_NAME)
+    assert default_policy.is_fast is False
+    assert default_policy.request_delay[0] >= 1.0
+
+    fast_policy = get_policy("hizli")
+    assert fast_policy.is_fast is True
+    assert fast_policy.warning
+    assert fast_policy.max_tickers_per_run is not None and fast_policy.max_tickers_per_run <= 10
+    assert get_policy("normal") == fast_policy
+
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        reg = BistRegistry(cache_path=tmp_path / "bist.json")
+        app = KapIndirApp(
+            root,
+            output_dir=tmp_path / "out",
+            cache_dir=tmp_path,
+            registry=reg,
+            auto_load=False,
+        )
+        assert app.policy_label_to_key[app.policy_var.get()] == "guvenli"
+    finally:
+        if app._poll_job is not None:
+            root.after_cancel(app._poll_job)
+        root.destroy()
+
+
+def test_run_batch_ticker_limit_and_request_limit_and_resume(tmp_path: Path) -> None:
+    fast_test_policy = BatchPolicy(
+        name="test_cap",
+        label="Test Cap",
+        request_delay=(0.0, 0.0),
+        ticker_delay=(0.0, 0.0),
+        skip_delay=(0.0, 0.0),
+        cooldown_every=0,
+        cooldown_seconds=(0.0, 0.0),
+        rate_limit_backoff=0.01,
+        max_consecutive_blocks=2,
+        max_consecutive_errors=5,
+        max_requests=50,
+        max_tickers_per_run=5,
+    )
+
+    calls: list[str] = []
+
+    def fake_download_ticker(**kwargs):
+        ticker = kwargs["ticker"]
+        calls.append(ticker)
+        return TickerManifest("1.0", ticker, f"{ticker} A.Ş.", f"oid_{ticker}", "")
+
+    out_dir = tmp_path / "ticker_cap"
+    with (
+        patch.dict(BATCH_POLICIES, {"test_cap": fast_test_policy}),
+        patch.object(batch_mod, "download_ticker", side_effect=fake_download_ticker),
+        patch.object(batch_mod, "interruptible_sleep", return_value=True),
+    ):
+        res1 = run_batch(
+            tickers=["A", "B", "C", "D"],
+            output_dir=out_dir,
+            cache_dir=tmp_path,
+            policy_name="test_cap",
+            quarters=[(2026, 3)],
+            max_tickers_per_run=2,
+        )
+
+    assert res1.stopped_reason == "paused_ticker_limit"
+    assert res1.state.completed_tickers == ["A", "B"]
+    assert res1.state.remaining_tickers == ["C", "D"]
+
+    saved = load_batch_state(out_dir)
+    assert saved is not None
+    calls.clear()
+    with (
+        patch.dict(BATCH_POLICIES, {"test_cap": fast_test_policy}),
+        patch.object(batch_mod, "download_ticker", side_effect=fake_download_ticker),
+        patch.object(batch_mod, "interruptible_sleep", return_value=True),
+    ):
+        res2 = run_batch(
+            output_dir=out_dir,
+            cache_dir=tmp_path,
+            resume_state=saved,
+            max_tickers_per_run=5,
+        )
+
+    assert res2.stopped_reason == "completed"
+    assert calls == ["C", "D"]
+
+    def hit_req_limit(**kwargs):
+        raise KapRequestLimitError("limit", request_count=10, max_requests=10)
+
+    out_req = tmp_path / "req_cap"
+    with (
+        patch.dict(BATCH_POLICIES, {"test_cap": fast_test_policy}),
+        patch.object(batch_mod, "download_ticker", side_effect=hit_req_limit),
+    ):
+        res_req = run_batch(
+            tickers=["A", "B"],
+            output_dir=out_req,
+            cache_dir=tmp_path,
+            policy_name="test_cap",
+            quarters=[(2026, 3)],
+        )
+
+    assert res_req.stopped_reason == "paused_request_limit"
+    assert res_req.state.status == "paused"
+
+
+def test_cli_fast_mode_cap_and_polite_default(tmp_path: Path) -> None:
+    too_many = [f"T{i:02d}" for i in range(11)]
+    rc = cli_mod.main([*too_many, "--koruma", "hizli", "--out", str(tmp_path)])
+    assert rc == 2
+
+    captured: dict = {}
+
+    def fake_run_batch(**kwargs):
+        captured.update(kwargs)
+        st = BatchState(
+            schema_version="1.0",
+            job_id="cli_test",
+            created_at="",
+            updated_at="",
+            status="completed",
+            policy_name=kwargs["policy_name"],
+            tickers=list(kwargs.get("tickers") or []),
+            completed_tickers=list(kwargs.get("tickers") or []),
+        )
+        return BatchRunResult(state=st, manifests={}, stopped_reason="completed")
+
+    with patch.object(cli_mod, "run_batch", side_effect=fake_run_batch):
+        rc_ok = cli_mod.main(["THYAO", "--ceyrek", "2026-Q3", "--out", str(tmp_path)])
+
+    assert rc_ok == 0
+    assert captured["policy_name"] == "guvenli"

@@ -12,14 +12,12 @@ from typing import Any
 
 import httpx
 
+from kap_indir.client import KapRateLimitError, RATE_LIMIT_STATUS_CODES, USER_AGENT
 from kap_indir.models import CompanyInfo, tr_upper
 
 BIST_COMPANIES_URL = "https://www.kap.org.tr/tr/bist-sirketler"
 DEFAULT_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    ),
+    "User-Agent": USER_AGENT,
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "tr-TR,tr;q=0.9,en;q=0.8",
 }
@@ -146,7 +144,7 @@ def select_primary_code(codes: list[str]) -> str:
 
 
 class BistRegistry:
-    """Yerel JSON önbellekli resmi BIST hisse kodu -> MKK Member OID rehberi."""
+    """Yerel JSON önbellekli BIST hisse kodu -> MKK Member OID rehberi."""
 
     def __init__(
         self,
@@ -207,6 +205,11 @@ class BistRegistry:
     def _fetch_remote(self) -> dict[str, CompanyInfo]:
         if self._external_client is not None:
             resp = self._external_client.get(BIST_COMPANIES_URL, headers=DEFAULT_HEADERS)
+            if resp.status_code in RATE_LIMIT_STATUS_CODES:
+                raise KapRateLimitError(
+                    f"KAP erişim/hız sınırı (HTTP {resp.status_code}): {BIST_COMPANIES_URL}",
+                    status_code=resp.status_code,
+                )
             resp.raise_for_status()
             return _extract_companies_from_html(resp.text)
 
@@ -216,6 +219,11 @@ class BistRegistry:
             headers=DEFAULT_HEADERS,
         ) as client:
             resp = client.get(BIST_COMPANIES_URL)
+            if resp.status_code in RATE_LIMIT_STATUS_CODES:
+                raise KapRateLimitError(
+                    f"KAP erişim/hız sınırı (HTTP {resp.status_code}): {BIST_COMPANIES_URL}",
+                    status_code=resp.status_code,
+                )
             resp.raise_for_status()
             return _extract_companies_from_html(resp.text)
 

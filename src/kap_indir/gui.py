@@ -13,7 +13,15 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 from typing import Any
 
-from kap_indir.batch import BATCH_POLICIES, BatchState, load_batch_state, run_batch
+from kap_indir.batch import (
+    BATCH_POLICIES,
+    BatchState,
+    DEFAULT_POLICY_NAME,
+    FAST_MODE_MAX_TICKERS,
+    get_policy,
+    load_batch_state,
+    run_batch,
+)
 from kap_indir.bundle import merge_analysis_package
 from kap_indir.models import CompanyInfo, tr_lower, tr_upper
 from kap_indir.pdf_trimmer import trim_footnotes_pdf
@@ -67,9 +75,9 @@ class KapIndirApp:
         self.is_running = False
         self._poll_job: str | None = None
 
-        self.root.title("KAP Çeyreklik Bilanço ve Faaliyet Raporu İndirici")
-        self.root.geometry("980x780")
-        self.root.minsize(860, 680)
+        self.root.title("kap-indir — BIST Finansal Rapor İndirici (Resmi Olmayan Araç)")
+        self.root.geometry("980x810")
+        self.root.minsize(860, 700)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
         self._init_variables()
@@ -111,7 +119,7 @@ class KapIndirApp:
         self.lang_var = tk.StringVar(value="tr")
         self.policy_label_to_key = {p.label: p.name for p in BATCH_POLICIES.values()}
         self.policy_key_to_label = {p.name: p.label for p in BATCH_POLICIES.values()}
-        self.policy_var = tk.StringVar(value=self.policy_key_to_label["normal"])
+        self.policy_var = tk.StringVar(value=self.policy_key_to_label[DEFAULT_POLICY_NAME])
 
         self.out_dir_var = tk.StringVar(value=str(self.output_dir.resolve()))
         self.status_var = tk.StringVar(value="Hazır. Hisse ve çeyrek seçip başlatabilirsiniz.")
@@ -130,9 +138,15 @@ class KapIndirApp:
 
         ttk.Label(
             header,
-            text="KAP Bilanço ve Faaliyet Raporu İndirici",
+            text="kap-indir — BIST Bilanço ve Faaliyet Raporu İndirici",
             font=("Segoe UI", 13, "bold"),
         ).grid(row=0, column=0, sticky="w")
+        ttk.Label(
+            header,
+            text="Resmi araç değildir — KAP / MKK ile bağlantısı yoktur (Bireysel araştırma ve eğitim amaçlı)",
+            foreground="#6b7280",
+            font=("Segoe UI", 8),
+        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(1, 0))
         ttk.Label(header, textvariable=self.registry_status_var).grid(
             row=0, column=1, sticky="e", padx=(0, 8)
         )
@@ -291,8 +305,8 @@ class KapIndirApp:
             side=tk.LEFT
         )
 
-        # 3. Bölüm: Dosya, Çıktı ve Blok Koruma Ayarları
-        opts_frame = ttk.LabelFrame(main, text="3. Dosya ve KAP Blok Koruma Ayarları", padding=8)
+        # 3. Bölüm: Dosya, Çıktı ve İstek Hız Sınırlama Ayarları
+        opts_frame = ttk.LabelFrame(main, text="3. Dosya ve İstek Hız Sınırlama Ayarları", padding=8)
         opts_frame.grid(row=3, column=0, sticky="ew", pady=(0, 8))
         opts_frame.columnconfigure(1, weight=1)
 
@@ -345,17 +359,23 @@ class KapIndirApp:
             state="readonly",
         ).pack(side=tk.LEFT, padx=(0, 14))
 
-        ttk.Label(combo_row, text="KAP Blok Koruması:").pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Combobox(
+        ttk.Label(combo_row, text="Hız Sınırı Profili:").pack(side=tk.LEFT, padx=(0, 4))
+        self.policy_combo = ttk.Combobox(
             combo_row,
             textvariable=self.policy_var,
             values=list(self.policy_label_to_key.keys()),
-            width=38,
+            width=46,
             state="readonly",
-        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        )
+        self.policy_combo.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.policy_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_policy_change())
+
+        self.policy_info_label = ttk.Label(opts_frame, text="", wraplength=880)
+        self.policy_info_label.grid(row=3, column=0, columnspan=3, sticky="w", pady=(0, 6))
+        self._on_policy_change()
 
         dir_row = ttk.Frame(opts_frame)
-        dir_row.grid(row=3, column=0, columnspan=3, sticky="ew")
+        dir_row.grid(row=4, column=0, columnspan=3, sticky="ew")
         dir_row.columnconfigure(1, weight=1)
         ttk.Label(dir_row, text="Kayıt Klasörü:").grid(row=0, column=0, padx=(0, 6))
         ttk.Entry(dir_row, textvariable=self.out_dir_var).grid(row=0, column=1, sticky="ew", padx=(0, 6))
@@ -442,6 +462,24 @@ class KapIndirApp:
         for c in self.filtered_companies:
             self.company_listbox.insert(tk.END, f"{c.stock_code} — {c.title}")
 
+    def _on_policy_change(self) -> None:
+        policy_key = self.policy_label_to_key.get(self.policy_var.get(), DEFAULT_POLICY_NAME)
+        policy = get_policy(policy_key)
+        if policy.is_fast:
+            self.policy_info_label.configure(
+                text=policy.warning,
+                foreground="#b91c1c",
+            )
+        else:
+            self.policy_info_label.configure(
+                text=(
+                    f"Nazik mod aktif: istekler arası {policy.request_delay[0]:.1f}-{policy.request_delay[1]:.1f} sn, "
+                    f"hisseler arası {policy.ticker_delay[0]:.1f}-{policy.ticker_delay[1]:.1f} sn bekleme; "
+                    f"oturum sınırı: maks. {policy.max_tickers_per_run} hisse / {policy.max_requests} istek."
+                ),
+                foreground="#374151",
+            )
+
     def _on_stock_mode_change(self) -> None:
         is_all = self.stock_mode_var.get() == "all"
         state = tk.DISABLED if is_all else tk.NORMAL
@@ -455,7 +493,10 @@ class KapIndirApp:
         ):
             widget.configure(state=state)
         if is_all:
-            self.policy_var.set(self.policy_key_to_label["guvenli"])
+            policy_key = self.policy_label_to_key.get(self.policy_var.get(), DEFAULT_POLICY_NAME)
+            if get_policy(policy_key).is_fast:
+                self.policy_var.set(self.policy_key_to_label[DEFAULT_POLICY_NAME])
+            self._on_policy_change()
 
     def _add_selected_from_listbox(self) -> None:
         indices = self.company_listbox.curselection()
@@ -579,7 +620,17 @@ class KapIndirApp:
             messagebox.showwarning("Eksik Seçim", str(exc))
             return
 
+        policy_key = self.policy_label_to_key.get(self.policy_var.get(), DEFAULT_POLICY_NAME)
+        policy = get_policy(policy_key)
+
         if self.stock_mode_var.get() == "all":
+            if policy.is_fast:
+                messagebox.showwarning(
+                    "Hızlı Mod Sınırı",
+                    f"Hızlı mod en fazla {FAST_MODE_MAX_TICKERS} hisse için kullanılabilir ve tüm BIST "
+                    "taramasında kapalıdır. Lütfen 'Nazik / Varsayılan' veya 'Ekstra Nazik' profilini seçin.",
+                )
+                return
             if not self.all_companies:
                 try:
                     self.all_companies = self.registry.list_unique_companies()
@@ -589,7 +640,8 @@ class KapIndirApp:
             tickers = [c.stock_code for c in self.all_companies]
             if not messagebox.askyesno(
                 "Tüm BIST Şirketleri",
-                f"Toplam {len(tickers)} BIST şirketi blok korumalı ve molalı şekilde "
+                f"Toplam {len(tickers)} BIST şirketi nazik hız sınırı, molalar ve oturum üst sınırı "
+                f"(maks. {policy.max_tickers_per_run} hisse / {policy.max_requests} istek) ile "
                 "sırayla taranacak. Başlatılsın mı?",
             ):
                 return
@@ -598,14 +650,26 @@ class KapIndirApp:
             if not tickers:
                 messagebox.showwarning("Eksik Seçim", "Lütfen en az bir hisse seçin veya yazın.")
                 return
+            if policy.is_fast:
+                if len(tickers) > FAST_MODE_MAX_TICKERS:
+                    messagebox.showwarning(
+                        "Hızlı Mod Sınırı",
+                        f"Hızlı mod en fazla {FAST_MODE_MAX_TICKERS} hisse için kullanılabilir. "
+                        "Lütfen 'Nazik / Varsayılan' veya 'Ekstra Nazik' profilini seçin.",
+                    )
+                    return
+                if not messagebox.askyesno(
+                    "Hızlı Mod Uyarısı",
+                    f"{policy.warning}\n\nYine de hızlı modda devam etmek istiyor musunuz?",
+                ):
+                    return
 
         out_path = Path(self.out_dir_var.get().strip() or "raporlar")
-        policy_key = self.policy_label_to_key.get(self.policy_var.get(), "guvenli")
 
         self._launch_worker(
             tickers=tickers,
             output_dir=out_path,
-            policy_name=policy_key,
+            policy_name=policy.name,
             quarters=quarters,
             last_n=last_n,
             from_year=from_y,
@@ -734,6 +798,11 @@ class KapIndirApp:
                     self.status_var.set(
                         "KAP hız sınırı nedeniyle güvenli durduruldu — daha sonra 'Devam Et' ile sürdürebilirsiniz."
                     )
+                elif res.stopped_reason in {"paused_ticker_limit", "paused_request_limit"}:
+                    self.status_var.set(
+                        f"Oturum sınırı doldu ({len(res.state.completed_tickers)}/{len(res.state.tickers)}) "
+                        "— kalanlar için 'Devam Et' kullanabilirsiniz."
+                    )
                 else:
                     self.status_var.set(
                         f"Duraklatıldı: {len(res.state.completed_tickers)}/{len(res.state.tickers)} tamamlandı."
@@ -755,6 +824,15 @@ class KapIndirApp:
                 else f"Toplu indirme başladı: {total} hisse | Koruma: {p['policy']}"
             )
             self._append_log(msg, "info")
+        elif ev == "fast_mode_warning":
+            self._append_log(f"[UYARI] {p['warning']}", "warn")
+        elif ev == "session_limit_reached":
+            limit_kind = "hisse" if p.get("limit_type") == "tickers" else "istek"
+            self._append_log(
+                f"[SINIR] Oturum {limit_kind} sınırı ({p['limit']}) doldu "
+                f"({p['completed']}/{p['total']}). Kalanlar için 'Devam Et' kullanabilirsiniz.",
+                "warn",
+            )
         elif ev == "ticker_start":
             self.status_var.set(f"[{p['index']}/{p['total']}] {p['ticker']} sorgulanıyor...")
         elif ev == "quarter_start":

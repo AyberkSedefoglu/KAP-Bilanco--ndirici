@@ -484,7 +484,7 @@ def render_markdown(
     lines.append(f"- **Sunum Para Birimi:** {integrity.presentation_currency or 'Belirtilmemiş'}")
     lines.append(f"- **Finansal Tablo Niteliği:** {integrity.consolidation_type}")
     if source_url:
-        lines.append(f"- **Resmi KAP Kaynağı:** {source_url}")
+        lines.append(f"- **KAP Bildirim Kaynağı:** {source_url}")
 
     if integrity.balance_sheet_matches is True:
         lines.append(
